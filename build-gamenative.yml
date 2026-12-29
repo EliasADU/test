@@ -1,0 +1,521 @@
+# Builds GameNative v1.4.2 so that games started from another app, a shortcut or a command
+# show only black until the game appears. Opening GameNative normally is unchanged.
+name: Build GameNative with black external launches
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift
+
+      - uses: actions/checkout@v4
+        with:
+          repository: utkarshdalal/GameNative
+          ref: v1.4.2
+
+      - name: Check out submodules
+        run: git submodule update --init --recursive iq80-leveldb/upstream snappy-java/upstream
+
+      - name: Add swap
+        run: |
+          sudo fallocate -l 8G /mnt/swapfile.ci
+          sudo chmod 600 /mnt/swapfile.ci
+          sudo mkswap /mnt/swapfile.ci
+          sudo swapon /mnt/swapfile.ci
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: "17"
+          distribution: temurin
+
+      - name: Make external launches black
+        run: |
+          cat > "$RUNNER_TEMP/loading.patch" <<'END_OF_PATCH'
+          diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+          index b94541e..29d4dc4 100644
+          --- a/app/src/main/AndroidManifest.xml
+          +++ b/app/src/main/AndroidManifest.xml
+          @@ -69,7 +69,7 @@
+                       android:screenOrientation="${screenOrientation}"
+                       android:windowSoftInputMode="adjustResize"
+                       android:configChanges="orientation|screenSize|keyboard|keyboardHidden|navigation"
+          -            android:theme="@style/Theme.Pluvia">
+          +            android:theme="@style/Theme.Pluvia.BlackStart">
+                       <intent-filter>
+                           <action android:name="android.intent.action.VIEW" />
+           
+          @@ -186,13 +186,20 @@
+                       android:theme="@style/Theme.Pluvia" />
+           
+                   <!-- Launcher icon aliases to allow switching app icon at runtime -->
+          +        <!-- Opened by the launcher icon; hands over to MainActivity straight away -->
+          +        <activity
+          +            android:name=".LauncherEntryActivity"
+          +            android:exported="false"
+          +            android:screenOrientation="${screenOrientation}"
+          +            android:theme="@style/Theme.Pluvia" />
+          +
+                   <activity-alias
+                       android:name=".MainActivityAliasDefault"
+                       android:enabled="true"
+                       android:exported="true"
+                       android:icon="@mipmap/ic_launcher"
+                       android:label="@string/app_name"
+          -            android:targetActivity=".MainActivity">
+          +            android:targetActivity=".LauncherEntryActivity">
+                       <intent-filter>
+                           <action android:name="android.intent.action.MAIN" />
+                           <category android:name="android.intent.category.LAUNCHER" />
+          @@ -204,7 +211,7 @@
+                       android:exported="true"
+                       android:icon="@mipmap/ic_launcher_alt"
+                       android:label="@string/app_name"
+          -            android:targetActivity=".MainActivity">
+          +            android:targetActivity=".LauncherEntryActivity">
+                       <intent-filter>
+                           <action android:name="android.intent.action.MAIN" />
+                           <category android:name="android.intent.category.LAUNCHER" />
+          diff --git a/app/src/main/java/app/gamenative/LauncherEntryActivity.kt b/app/src/main/java/app/gamenative/LauncherEntryActivity.kt
+          new file mode 100644
+          index 0000000..97c9f82
+          --- /dev/null
+          +++ b/app/src/main/java/app/gamenative/LauncherEntryActivity.kt
+          @@ -0,0 +1,26 @@
+          +package app.gamenative
+          +
+          +import android.app.Activity
+          +import android.content.Intent
+          +import android.os.Bundle
+          +
+          +/**
+          + * What the launcher icon opens. It carries the normal splash screen, so that [MainActivity], which
+          + * other apps start directly, can have a black one.
+          + */
+          +class LauncherEntryActivity : Activity() {
+          +    override fun onCreate(savedInstanceState: Bundle?) {
+          +        super.onCreate(savedInstanceState)
+          +        // Already running underneath: closing this brings the existing screen back as it was
+          +        val alreadyOpen = !isTaskRoot && intent.action == Intent.ACTION_MAIN
+          +        if (!alreadyOpen) {
+          +            val forward = Intent(intent)
+          +                .setClass(this, MainActivity::class.java)
+          +                .setFlags(intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)
+          +            startActivity(forward)
+          +        }
+          +        finish()
+          +        @Suppress("DEPRECATION")
+          +        overridePendingTransition(0, 0)
+          +    }
+          +}
+          diff --git a/app/src/main/java/app/gamenative/MainActivity.kt b/app/src/main/java/app/gamenative/MainActivity.kt
+          index 7fb78ed..8c83cf0 100644
+          --- a/app/src/main/java/app/gamenative/MainActivity.kt
+          +++ b/app/src/main/java/app/gamenative/MainActivity.kt
+          @@ -8,6 +8,7 @@ import android.content.Intent
+           import android.content.pm.ActivityInfo
+           import android.content.res.Configuration
+           import android.graphics.Color.TRANSPARENT
+          +import android.graphics.drawable.ColorDrawable
+           import android.hardware.input.InputManager
+           import android.os.Build
+           import android.os.Bundle
+          @@ -59,6 +60,7 @@ import app.gamenative.data.GameSource
+           import app.gamenative.powercontrol.PowerManager
+           import app.gamenative.utils.ContainerUtils
+           import app.gamenative.utils.IconDecoder
+          +import app.gamenative.launch.LaunchBlackout
+           import app.gamenative.utils.IntentLaunchManager
+           import app.gamenative.utils.LauncherOrientation
+           import app.gamenative.utils.LocaleHelper
+          @@ -230,6 +232,8 @@ class MainActivity : ComponentActivity() {
+               }
+           
+               override fun onCreate(savedInstanceState: Bundle?) {
+          +        // The manifest theme only blackens the start-up window
+          +        setTheme(R.style.Theme_Pluvia)
+                   // Full immersive mode - transparent system bars for console-like experience
+                   enableEdgeToEdge(
+                       statusBarStyle = SystemBarStyle.dark(TRANSPARENT),
+          @@ -270,7 +274,12 @@ class MainActivity : ComponentActivity() {
+           
+                   ContainerUtils.setContainerDefaults(applicationContext)
+           
+          +        // A fresh start is a normal one unless the intent below says otherwise
+          +        if (savedInstanceState == null) LaunchBlackout.end("activity started")
+                   handleLaunchIntent(intent)
+          +        if (LaunchBlackout.active.value) {
+          +            window.setBackgroundDrawable(ColorDrawable(android.graphics.Color.BLACK))
+          +        }
+           
+                   // Prevent device from sleeping while app is open
+                   AppUtils.keepScreenOn(this)
+          @@ -402,6 +411,7 @@ class MainActivity : ComponentActivity() {
+                       val launchRequest = IntentLaunchManager.parseLaunchIntent(intent, applicationContext)
+                       if (launchRequest != null) {
+                           Timber.d("[IntentLaunch]: Received external launch intent for app ${launchRequest.appId}")
+          +                LaunchBlackout.begin()
+           
+                           if (isNewIntent) {
+                               // supersedes any stale pending request
+          @@ -427,6 +437,7 @@ class MainActivity : ComponentActivity() {
+                       }
+                   } catch (e: Exception) {
+                       Timber.e(e, "[IntentLaunch]: Failed to handle launch intent")
+          +            LaunchBlackout.end("intent failed")
+                   }
+               }
+           
+          @@ -735,6 +746,10 @@ class MainActivity : ComponentActivity() {
+                   // Log.d("MainActivity$index", "dispatchKeyEvent(${event.keyCode}):\n$event")
+                   LastInput.onKey(event)
+           
+          +        // The library is alive under the black screen; keep buttons from reaching it.
+          +        // Volume and other system keys still work.
+          +        if (LaunchBlackout.active.value && (!event.isSystem || event.keyCode == KeyEvent.KEYCODE_BACK)) return true
+          +
+                   var eventDispatched = PluviaApp.events.emit(AndroidEvent.KeyEvent(event)) { keyEvent ->
+                       keyEvent.any { it }
+                   } == true
+          @@ -766,6 +781,8 @@ class MainActivity : ComponentActivity() {
+                   // Log.d("MainActivity$index", "dispatchGenericMotionEvent(${ev?.deviceId}:${ev?.device?.name}):\n$ev")
+                   ev?.let(LastInput::onMotion)
+           
+          +        if (LaunchBlackout.active.value) return true
+          +
+                   val eventDispatched = PluviaApp.events.emit(AndroidEvent.MotionEvent(ev)) { event ->
+                       event.any { it }
+                   } == true
+          diff --git a/app/src/main/java/app/gamenative/launch/LaunchBlackout.kt b/app/src/main/java/app/gamenative/launch/LaunchBlackout.kt
+          new file mode 100644
+          index 0000000..32933aa
+          --- /dev/null
+          +++ b/app/src/main/java/app/gamenative/launch/LaunchBlackout.kt
+          @@ -0,0 +1,25 @@
+          +package app.gamenative.launch
+          +
+          +import kotlinx.coroutines.flow.MutableStateFlow
+          +import kotlinx.coroutines.flow.StateFlow
+          +import kotlinx.coroutines.flow.asStateFlow
+          +import timber.log.Timber
+          +
+          +/**
+          + * True from the moment another app, a shortcut or a command starts a game until the game's window
+          + * appears. While it is active GameNative draws nothing but black.
+          + */
+          +object LaunchBlackout {
+          +    private val _active = MutableStateFlow(false)
+          +    val active: StateFlow<Boolean> = _active.asStateFlow()
+          +
+          +    fun begin() {
+          +        _active.value = true
+          +    }
+          +
+          +    fun end(reason: String) {
+          +        if (_active.compareAndSet(expect = true, update = false)) {
+          +            Timber.tag("LaunchBlackout").i("ended: %s", reason)
+          +        }
+          +    }
+          +}
+          diff --git a/app/src/main/java/app/gamenative/ui/PluviaMain.kt b/app/src/main/java/app/gamenative/ui/PluviaMain.kt
+          index c052668..8173e8e 100644
+          --- a/app/src/main/java/app/gamenative/ui/PluviaMain.kt
+          +++ b/app/src/main/java/app/gamenative/ui/PluviaMain.kt
+          @@ -26,6 +26,7 @@ import androidx.compose.material3.Text
+           import androidx.compose.runtime.Composable
+           import androidx.compose.runtime.DisposableEffect
+           import androidx.compose.runtime.LaunchedEffect
+          +import androidx.compose.runtime.collectAsState
+           import androidx.compose.runtime.getValue
+           import androidx.compose.runtime.mutableIntStateOf
+           import androidx.compose.runtime.mutableStateOf
+          @@ -61,6 +62,8 @@ import app.gamenative.NetworkMonitor
+           import app.gamenative.PluviaApp
+           import app.gamenative.PrefManager
+           import app.gamenative.R
+          +import app.gamenative.launch.LaunchBlackout
+          +import app.gamenative.ui.components.LaunchBlackoutOverlay
+           import app.gamenative.data.GameSource
+           import app.gamenative.enums.AppTheme
+           import app.gamenative.enums.LoginResult
+          @@ -193,6 +196,9 @@ import kotlinx.coroutines.withTimeoutOrNull
+           import timber.log.Timber
+           
+           private const val PENDING_LAUNCH_TIMEOUT_MS = 10_000L
+          +
+          +private const val BLACKOUT_IDLE_MS = 30_000L
+          +private const val BLACKOUT_AFTER_PROMPT_MS = 3_000L
+           private const val STEAM_APP_INFO_AWAIT_MS = 30_000L
+           private const val PENDING_AFTER_SIGN_IN = "user is now logged in"
+           private const val SNACKBAR_SHOW_TIMEOUT_MS = 15_000L
+          @@ -320,6 +326,7 @@ private fun signInNeededFor(context: Context, appId: String): String? =
+           /** Show snackbar for a deferred launch based on what it waits for. Returns true if shown. */
+           private fun showDeferredLaunchSnackbar(context: Context, appId: String): Boolean {
+               val store = signInNeededFor(context, appId)
+          +    if (store != null) LaunchBlackout.end("sign-in needed")
+               SnackbarManager.show(
+                   if (store != null) {
+                       context.getString(R.string.intent_launch_sign_in_required, store)
+          @@ -336,6 +343,7 @@ private fun consumePendingSteamLoginError(context: Context) {
+               val gameSource = ContainerUtils.extractGameSourceFromContainerId(request.appId)
+               if (gameSource != GameSource.STEAM || SteamService.isLoggedIn) return
+               MainActivity.consumePendingLaunchRequest()
+          +    LaunchBlackout.end("steam login failed")
+               SnackbarManager.show(context.getString(R.string.intent_launch_steam_login_failed))
+           }
+           
+          @@ -472,6 +480,7 @@ fun PluviaMain(
+               val scope = rememberCoroutineScope()
+           
+               val state by viewModel.state.collectAsStateWithLifecycle()
+          +    val launchBlackout by LaunchBlackout.active.collectAsState()
+           
+               var msgDialogState by rememberSaveable(stateSaver = MessageDialogState.Saver) {
+                   mutableStateOf(MessageDialogState(false))
+          @@ -570,6 +579,7 @@ fun PluviaMain(
+                   val requestedGameId = runCatching { ContainerUtils.extractGameIdFromContainerId(resolvedAppId) }.getOrNull()
+                   if (SteamService.keepAlive && requestedGameId != null && ActiveGameRegistry.get()?.appId == requestedGameId) {
+                       Timber.i("[PluviaMain]: Game $resolvedAppId already running; bringing XServer screen forward")
+          +            LaunchBlackout.end("already running")
+                       viewModel.setLoadingDialogVisible(false)
+                       val currentRoute = navController.currentDestination?.route
+                       if (currentRoute != PluviaScreen.XServer.route && currentRoute != PluviaScreen.WebView.route) {
+          @@ -686,6 +696,7 @@ fun PluviaMain(
+                       if (needsDeferLaunch(context, request.appId)) {
+                           Timber.tag("IntentLaunch").w("Pending launch timed out for ${request.appId}")
+                           MainActivity.consumePendingLaunchRequest()
+          +                LaunchBlackout.end("service timed out")
+                           // the sign-in snackbar already named the cause
+                           if (!waitsOnSignIn) SnackbarManager.show(context.getString(R.string.intent_launch_service_timeout))
+                       }
+          @@ -715,6 +726,21 @@ fun PluviaMain(
+                   }
+               }
+           
+          +    // Never strand the user on black: if the launch stops without a game or a visible step,
+          +    // go back to the normal screens. A closed question means it was most likely cancelled.
+          +    val launchPromptVisible = msgDialogState.visible
+          +    var launchPromptSeen by remember { mutableStateOf(false) }
+          +    LaunchedEffect(launchBlackout, state.loadingDialogVisible, state.showBootingSplash, launchPromptVisible) {
+          +        if (!launchBlackout) {
+          +            launchPromptSeen = false
+          +            return@LaunchedEffect
+          +        }
+          +        if (launchPromptVisible) launchPromptSeen = true
+          +        if (state.loadingDialogVisible || state.showBootingSplash || launchPromptVisible) return@LaunchedEffect
+          +        delay(if (launchPromptSeen) BLACKOUT_AFTER_PROMPT_MS else BLACKOUT_IDLE_MS)
+          +        LaunchBlackout.end("launch went idle")
+          +    }
+          +
+               LaunchedEffect(Unit) {
+                   viewModel.uiEvent.collect { event ->
+                       when (event) {
+          @@ -992,7 +1018,7 @@ fun PluviaMain(
+                       // TODO: remove this if statement once XServerScreen orientation change bug is fixed
+                       if (state.currentScreen != PluviaScreen.XServer) {
+                           // Hide or show status bar based on if in game or not
+          -                val shouldShowStatusBar = !PrefManager.hideStatusBarWhenNotInGame
+          +                val shouldShowStatusBar = !PrefManager.hideStatusBarWhenNotInGame && !LaunchBlackout.active.value
+                           PluviaApp.events.emit(AndroidEvent.SetSystemUIVisibility(shouldShowStatusBar))
+           
+                           // reset system ui visibility based on user preference
+          @@ -1005,6 +1031,15 @@ fun PluviaMain(
+                   }
+               }
+           
+          +    // The status bar was held back for the black screen; restore it if we end up in the library
+          +    var wasBlackout by remember { mutableStateOf(launchBlackout) }
+          +    LaunchedEffect(launchBlackout) {
+          +        if (wasBlackout && !launchBlackout && state.currentScreen != PluviaScreen.XServer) {
+          +            PluviaApp.events.emit(AndroidEvent.SetSystemUIVisibility(!PrefManager.hideStatusBarWhenNotInGame))
+          +        }
+          +        wasBlackout = launchBlackout
+          +    }
+          +
+               LaunchedEffect(Unit) {
+                   lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                       // Only attempt reconnection if not already connected/connecting and not in offline mode
+          @@ -1645,7 +1680,7 @@ fun PluviaMain(
+               ) {
+                   Box(modifier = Modifier.fillMaxSize()) {
+                       LoadingDialog(
+          -                visible = state.loadingDialogVisible,
+          +                visible = state.loadingDialogVisible && !launchBlackout,
+                           progress = state.loadingDialogProgress,
+                           message = state.loadingDialogMessage,
+                           onSkip = LaunchSkip.action.collectAsStateWithLifecycle().value,
+          @@ -2140,9 +2175,17 @@ fun PluviaMain(
+                           }
+                       }
+           
+          +            LaunchBlackoutOverlay(
+          +                visible = launchBlackout,
+          +                onCancel = {
+          +                    if (state.showBootingSplash) viewModel.abortBoot() else LaunchBlackout.end("cancelled")
+          +                },
+          +                modifier = Modifier.zIndex(1000f),
+          +            )
+          +
+                       Box(modifier = Modifier.zIndex(10f)) {
+                           BootingSplash(
+          -                    visible = state.showBootingSplash,
+          +                    visible = state.showBootingSplash && !launchBlackout,
+                               text = state.bootingSplashText,
+                               progress = state.bootingSplashProgress,
+                               heroImageUrl = state.bootingSplashHeroImageUrl,
+          @@ -2230,7 +2273,7 @@ fun PluviaMain(
+                               LaunchedEffect(isOffline) {
+                                   val shouldShowDialogs = !isOffline || !SteamUtils.hasStoredCredentials()
+           
+          -                        if (shouldShowDialogs && !state.annoyingDialogShown && PluviaApp.xEnvironment == null && !SteamService.keepAlive && !MainActivity.wasLaunchedViaExternalIntent) {
+          +                        if (shouldShowDialogs && !state.annoyingDialogShown && PluviaApp.xEnvironment == null && !SteamService.keepAlive && !MainActivity.wasLaunchedViaExternalIntent && !launchBlackout) {
+                                       val currentUpdateInfo = updateInfo
+                                       if (currentUpdateInfo != null) {
+                                           viewModel.setAnnoyingDialogShown(true)
+          diff --git a/app/src/main/java/app/gamenative/ui/components/LaunchBlackoutOverlay.kt b/app/src/main/java/app/gamenative/ui/components/LaunchBlackoutOverlay.kt
+          new file mode 100644
+          index 0000000..b3f7660
+          --- /dev/null
+          +++ b/app/src/main/java/app/gamenative/ui/components/LaunchBlackoutOverlay.kt
+          @@ -0,0 +1,41 @@
+          +package app.gamenative.ui.components
+          +
+          +import androidx.compose.foundation.background
+          +import androidx.compose.foundation.gestures.detectTapGestures
+          +import androidx.compose.foundation.layout.Box
+          +import androidx.compose.foundation.layout.fillMaxSize
+          +import androidx.compose.foundation.layout.size
+          +import androidx.compose.runtime.Composable
+          +import androidx.compose.runtime.getValue
+          +import androidx.compose.runtime.rememberUpdatedState
+          +import androidx.compose.ui.Alignment
+          +import androidx.compose.ui.Modifier
+          +import androidx.compose.ui.graphics.Color
+          +import androidx.compose.ui.input.pointer.pointerInput
+          +import androidx.compose.ui.unit.dp
+          +
+          +/** Covers everything in black and takes all touches. Holding the top-left corner cancels. */
+          +@Composable
+          +fun LaunchBlackoutOverlay(
+          +    visible: Boolean,
+          +    onCancel: () -> Unit,
+          +    modifier: Modifier = Modifier,
+          +) {
+          +    if (!visible) return
+          +    val currentOnCancel by rememberUpdatedState(onCancel)
+          +    Box(
+          +        modifier = modifier
+          +            .fillMaxSize()
+          +            .background(Color.Black)
+          +            .pointerInput(Unit) { detectTapGestures() },
+          +    ) {
+          +        Box(
+          +            modifier = Modifier
+          +                .align(Alignment.TopStart)
+          +                .size(96.dp)
+          +                .pointerInput(Unit) {
+          +                    detectTapGestures(onLongPress = { currentOnCancel() })
+          +                },
+          +        )
+          +    }
+          +}
+          diff --git a/app/src/main/java/app/gamenative/ui/model/MainViewModel.kt b/app/src/main/java/app/gamenative/ui/model/MainViewModel.kt
+          index 956b8a9..b17e151 100644
+          --- a/app/src/main/java/app/gamenative/ui/model/MainViewModel.kt
+          +++ b/app/src/main/java/app/gamenative/ui/model/MainViewModel.kt
+          @@ -17,6 +17,7 @@ import app.gamenative.data.LibraryPlayHistory
+           import app.gamenative.db.dao.LibraryPlayHistoryDao
+           import app.gamenative.di.IAppTheme
+           import app.gamenative.enums.AppTheme
+          +import app.gamenative.launch.LaunchBlackout
+           import app.gamenative.enums.LoginResult
+           import app.gamenative.enums.PathType
+           import app.gamenative.display.GameNativeDrm
+          @@ -445,7 +446,10 @@ class MainViewModel @Inject constructor(
+                           (if (held.sponsored) PrefManager.bootScreenAdsEnabled else PrefManager.bootScreenRecommendationsEnabled)
+                       val reuse = heldAllowed && System.currentTimeMillis() - bootAdHiddenAtMs < BOOT_AD_REUSE_WINDOW_MS
+                       val dismissed = System.currentTimeMillis() - bootAdDismissedAtMs < BOOT_AD_REUSE_WINDOW_MS
+          -            val ad = if (reuse || dismissed) {
+          +            val ad = if (LaunchBlackout.active.value) {
+          +                // Nothing is visible, so no card may be picked or counted as shown
+          +                null
+          +            } else if (reuse || dismissed) {
+                           held
+                       } else {
+                           BootAdRepository.pickBootCard()?.also {
+          @@ -482,6 +486,8 @@ class MainViewModel @Inject constructor(
+                       // bootAd stays in state so the exit fade keeps rendering it; the next show replaces it.
+                       PluviaApp.isBootingSplashShowing = false
+                       _state.update { it.copy(showBootingSplash = false, alreadyClearedBootingSplash = true, bootingSplashProgress = MainState().bootingSplashProgress) }
+          +            // After the state write, so the regular splash never gets a frame
+          +            LaunchBlackout.end("boot finished")
+                   } else {
+                       PluviaApp.isBootingSplashShowing = value
+                       if (!value) {
+          @@ -672,7 +678,8 @@ class MainViewModel @Inject constructor(
+                       bootAdHiddenAtMs = 0L
+                       setShowBootingSplash(true)
+                       setExecArgs(execArgs)
+          -            bootAwaitingGameWindow = _state.value.bootAd != null
+          +            // Under the blackout, wait for the game itself rather than the Wine desktop
+          +            bootAwaitingGameWindow = _state.value.bootAd != null || LaunchBlackout.active.value
+                       if (bootAwaitingGameWindow) startBootGameExitWatch(context, appId)
+                       PluviaApp.events.emit(AndroidEvent.SetAllowedOrientation(PrefManager.allowedOrientation))
+           
+          diff --git a/app/src/main/res/values-v31/themes_black_start.xml b/app/src/main/res/values-v31/themes_black_start.xml
+          new file mode 100644
+          index 0000000..a556242
+          --- /dev/null
+          +++ b/app/src/main/res/values-v31/themes_black_start.xml
+          @@ -0,0 +1,8 @@
+          +<?xml version="1.0" encoding="utf-8"?>
+          +<resources>
+          +    <style name="Theme.Pluvia.BlackStart" parent="@style/Theme.Pluvia">
+          +        <item name="android:windowBackground">@android:color/black</item>
+          +        <item name="android:windowSplashScreenBackground">@android:color/black</item>
+          +        <item name="android:windowSplashScreenAnimatedIcon">@android:color/transparent</item>
+          +    </style>
+          +</resources>
+          diff --git a/app/src/main/res/values/themes_black_start.xml b/app/src/main/res/values/themes_black_start.xml
+          new file mode 100644
+          index 0000000..581bd8c
+          --- /dev/null
+          +++ b/app/src/main/res/values/themes_black_start.xml
+          @@ -0,0 +1,7 @@
+          +<?xml version="1.0" encoding="utf-8"?>
+          +<resources>
+          +    <!-- Start-up look of MainActivity, which swaps itself to Theme.Pluvia as soon as it runs -->
+          +    <style name="Theme.Pluvia.BlackStart" parent="@style/Theme.Pluvia">
+          +        <item name="android:windowBackground">@android:color/black</item>
+          +    </style>
+          +</resources>
+          END_OF_PATCH
+          git apply --verbose "$RUNNER_TEMP/loading.patch"
+
+      - name: Build
+        run: |
+          printf 'POSTHOG_API_KEY=dummy\nPOSTHOG_HOST=https://us.i.posthog.com\n' > local.properties
+          ./gradlew :app:bundleLegacyRelease
+
+      - name: Package a signed APK
+        run: |
+          keytool -genkeypair -keystore "$RUNNER_TEMP/key.jks" -storepass android -keypass android \
+            -alias key -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Personal build"
+          java -Xmx3g -jar tools/bundletool-all-1.17.2.jar build-apks \
+            --bundle=app/build/outputs/bundle/legacyRelease/app-legacy-release.aab \
+            --output=app.apks --mode=universal \
+            --ks="$RUNNER_TEMP/key.jks" --ks-key-alias=key --ks-pass=pass:android --key-pass=pass:android
+          unzip -o app.apks universal.apk
+          mv universal.apk gamenative-black-loading.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gamenative-black-loading
+          path: gamenative-black-loading.apk
